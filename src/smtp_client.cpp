@@ -9,12 +9,15 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <unistd.h>
+#include <sys/time.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/buffer.h>
 #include <ctime>
+#include <random>
+#include <openssl/x509v3.h>
 
 namespace Pens {
 
@@ -101,6 +104,13 @@ bool SmtpClient::connect() {
     serverAddr.sin_port = htons(port_);
     std::memcpy(&serverAddr.sin_addr, host->h_addr_list[0], host->h_length);
     
+    // Bound every read and write so a stalled server cannot hang the caller.
+    struct timeval timeout;
+    timeout.tv_sec = 20;
+    timeout.tv_usec = 0;
+    setsockopt(connection_->socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(connection_->socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
     if (::connect(connection_->socket, (struct sockaddr*)&serverAddr, sizeof(serverAddr)) < 0) {
         LOG_ERROR("Failed to connect to SMTP server");
         close(connection_->socket);
@@ -108,6 +118,12 @@ bool SmtpClient::connect() {
         return false;
     }
     
+    // Port 465 is implicit TLS: the handshake comes before the greeting.
+    bool implicitTls = useSsl_ && port_ == 465;
+    if (implicitTls && !startTls()) {
+        return false;
+    }
+
     // Read welcome message
     if (!readResponse(220)) {
         LOG_ERROR("SMTP server did not send welcome message");
@@ -122,33 +138,17 @@ bool SmtpClient::connect() {
         return false;
     }
     
-    // Setup SSL/TLS if needed (STARTTLS)
-    if (useSsl_ && port_ != 465) {  // 465 = implicit SSL, others use STARTTLS
+    // Other ports upgrade the plain connection with STARTTLS.
+    if (useSsl_ && !implicitTls) {
         sendCommand("STARTTLS\r\n");
         if (!readResponse(220)) {
             LOG_ERROR("STARTTLS command failed");
             return false;
         }
         
-        SSL_library_init();
-        SSL_load_error_strings();
-        OpenSSL_add_all_algorithms();
-        
-        connection_->sslContext = SSL_CTX_new(TLS_client_method());
-        if (!connection_->sslContext) {
-            LOG_ERROR("Failed to create SSL context");
+        if (!startTls()) {
             return false;
         }
-        
-        connection_->ssl = SSL_new(connection_->sslContext);
-        SSL_set_fd(connection_->ssl, connection_->socket);
-        
-        if (SSL_connect(connection_->ssl) != 1) {
-            LOG_ERROR("SSL handshake failed");
-            return false;
-        }
-        
-        LOG_INFO("SSL connection established");
         
         // Re-send EHLO after STARTTLS
         sendCommand("EHLO localhost\r\n");
@@ -161,6 +161,41 @@ bool SmtpClient::connect() {
     connected_ = true;
     LOG_INFO("Successfully connected to SMTP server");
     
+    return true;
+}
+
+bool SmtpClient::startTls() {
+    connection_->sslContext = SSL_CTX_new(TLS_client_method());
+    if (!connection_->sslContext) {
+        LOG_ERROR("Failed to create SSL context");
+        return false;
+    }
+
+    // Verify the server certificate against the system trust store (or the
+    // bundle named by SSL_CERT_FILE) and check it was issued for server_.
+    SSL_CTX_set_default_verify_paths(connection_->sslContext);
+    SSL_CTX_set_verify(connection_->sslContext, SSL_VERIFY_PEER, nullptr);
+
+    connection_->ssl = SSL_new(connection_->sslContext);
+    SSL_set_fd(connection_->ssl, connection_->socket);
+    SSL_set_tlsext_host_name(connection_->ssl, server_.c_str());
+    SSL_set1_host(connection_->ssl, server_.c_str());
+
+    // Anything buffered before the handshake belongs to the plain session.
+    readBuffer_.clear();
+
+    if (SSL_connect(connection_->ssl) != 1) {
+        long verifyResult = SSL_get_verify_result(connection_->ssl);
+        if (verifyResult != X509_V_OK) {
+            LOG_ERROR(std::string("TLS certificate verification failed: ") +
+                      X509_verify_cert_error_string(verifyResult));
+        } else {
+            LOG_ERROR("SSL handshake failed");
+        }
+        return false;
+    }
+
+    LOG_INFO("TLS connection established");
     return true;
 }
 
@@ -286,10 +321,10 @@ bool SmtpClient::sendEmail(const std::string& from,
         return false;
     }
     
-    // Send email content
-    std::string email = formatEmail(from, to, subject, body);
+    // Send email content, then the end-of-data marker
+    std::string email = dotStuff(formatEmail(from, to, subject, body));
     sendCommand(email);
-    sendCommand("\r\n.\r\n");  // End of data
+    sendCommand("\r\n.\r\n");
     if (!readResponse(250)) {
         LOG_ERROR("Email data transmission failed");
         return false;
@@ -308,7 +343,7 @@ bool SmtpClient::sendVerificationCode(const std::string& to, const std::string& 
     body << "Best regards,\n";
     body << "Velivolant Team";
     
-    return sendEmail(username_, to, "Your Verification Code - Velivolant", body.str());
+    return sendEmail(from_.empty() ? username_ : from_, to, "Your Verification Code - Velivolant", body.str());
 }
 
 std::string SmtpClient::getConnectionStatus() const {
@@ -321,46 +356,112 @@ std::string SmtpClient::getConnectionStatus() const {
 }
 
 std::string SmtpClient::sendCommand(const std::string& command) {
-    if (!connected_) {
+    // connect() sends EHLO/STARTTLS before connected_ is set, so check the socket.
+    if (!connection_ || connection_->socket < 0) {
         return "";
     }
     
-    // Send command
-    if (useSsl_ && connection_->ssl) {
-        SSL_write(connection_->ssl, command.c_str(), command.length());
-    } else {
-        send(connection_->socket, command.c_str(), command.length(), 0);
+    // Write the whole command; a single write may be partial.
+    size_t sent = 0;
+    while (sent < command.length()) {
+        int n;
+        if (connection_->ssl) {
+            n = SSL_write(connection_->ssl, command.data() + sent, command.length() - sent);
+        } else {
+            n = send(connection_->socket, command.data() + sent, command.length() - sent, 0);
+        }
+        if (n <= 0) {
+            LOG_ERROR("Failed to write to SMTP server");
+            break;
+        }
+        sent += n;
     }
     
     return "";
 }
 
+int SmtpClient::takeReply(std::string& buffer, std::string* reply) {
+    // A reply is one or more CRLF-terminated lines; every line but the last
+    // has a '-' after the code ("250-SIZE"), the last a space ("250 OK").
+    size_t start = 0;
+    while (true) {
+        size_t end = buffer.find("\r\n", start);
+        if (end == std::string::npos) {
+            return -1;
+        }
+        std::string line = buffer.substr(start, end - start);
+        start = end + 2;
+        if (line.length() >= 3 && (line.length() == 3 || line[3] == ' ')) {
+            int code = -1;
+            try {
+                code = std::stoi(line.substr(0, 3));
+            } catch (const std::exception&) {
+                code = 0;  // malformed: report as unexpected, not "need more"
+            }
+            if (reply) {
+                *reply = buffer.substr(0, start);
+            }
+            buffer.erase(0, start);
+            return code;
+        }
+    }
+}
+
 bool SmtpClient::readResponse(int expectedCode) {
-    char buffer[1024];
-    int bytes;
-    
-    if (useSsl_ && connection_->ssl) {
-        bytes = SSL_read(connection_->ssl, buffer, sizeof(buffer) - 1);
-    } else {
-        bytes = recv(connection_->socket, buffer, sizeof(buffer) - 1, 0);
+    std::string reply;
+    int code;
+    while ((code = takeReply(readBuffer_, &reply)) < 0) {
+        char buffer[4096];
+        int bytes;
+        if (connection_->ssl) {
+            bytes = SSL_read(connection_->ssl, buffer, sizeof(buffer));
+        } else {
+            bytes = recv(connection_->socket, buffer, sizeof(buffer), 0);
+        }
+        if (bytes <= 0) {
+            LOG_ERROR("SMTP connection closed while waiting for a reply");
+            return false;
+        }
+        readBuffer_.append(buffer, bytes);
     }
     
-    if (bytes <= 0) {
+    LOG_DEBUG("SMTP response: " + reply);
+    
+    if (code != expectedCode) {
+        LOG_ERROR("SMTP server replied " + reply.substr(0, reply.find("\r\n")) +
+                  " (expected " + std::to_string(expectedCode) + ")");
         return false;
     }
-    
-    buffer[bytes] = '\0';
-    std::string response(buffer);
-    
-    LOG_DEBUG("SMTP response: " + response);
-    
-    // Parse response code (first 3 characters)
-    if (response.length() >= 3) {
-        int code = std::stoi(response.substr(0, 3));
-        return code == expectedCode;
+    return true;
+}
+
+std::string SmtpClient::dotStuff(const std::string& message) {
+    // Normalise line endings to CRLF and double any leading '.' (RFC 5321
+    // 4.5.2) so a line of "." in the body cannot end the DATA section early.
+    std::string out;
+    out.reserve(message.size() + 16);
+    bool lineStart = true;
+    for (size_t i = 0; i < message.size(); i++) {
+        char c = message[i];
+        if (c == '\r' && i + 1 < message.size() && message[i + 1] == '\n') {
+            continue;  // the '\n' that follows writes the CRLF
+        }
+        if (c == '\n') {
+            out += "\r\n";
+            lineStart = true;
+            continue;
+        }
+        if (lineStart && c == '.') {
+            out += '.';
+        }
+        out += c;
+        lineStart = false;
     }
-    
-    return false;
+    return out;
+}
+
+void SmtpClient::setFromAddress(const std::string& from) {
+    from_ = from;
 }
 
 std::string SmtpClient::formatEmail(const std::string& from,
@@ -378,6 +479,11 @@ std::string SmtpClient::formatEmail(const std::string& from,
     email << "To: " << to << "\r\n";
     email << "Subject: " << subject << "\r\n";
     email << "Date: " << dateStr << "\r\n";
+    // Message-ID: many providers score mail without one as spam.
+    std::string domain = from.find('@') != std::string::npos ? from.substr(from.find('@') + 1) : "localhost";
+    email << "Message-ID: <" << now << "." << std::hex << std::random_device{}() << std::dec
+          << "@" << domain << ">\r\n";
+    email << "MIME-Version: 1.0\r\n";
     email << "Content-Type: text/plain; charset=UTF-8\r\n";
     email << "\r\n";
     email << body;
