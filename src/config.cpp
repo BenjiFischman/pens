@@ -1,5 +1,6 @@
 #include "config.hpp"
 #include "logger.hpp"
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <cstdlib>

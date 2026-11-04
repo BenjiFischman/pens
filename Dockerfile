@@ -9,6 +9,7 @@ RUN apt-get update && apt-get install -y \
     make \
     cmake \
     libssl-dev \
+    libcurl4-openssl-dev \
     pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
@@ -29,6 +30,7 @@ FROM ubuntu:22.04
 # Install runtime dependencies only
 RUN apt-get update && apt-get install -y \
     libssl3 \
+    libcurl4 \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
