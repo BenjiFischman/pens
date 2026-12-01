@@ -2,6 +2,7 @@
 #include "notification_processor.hpp"
 #include "config.hpp"
 #include "logger.hpp"
+#include "send_verification.hpp"
 #include "oauth_token_manager.hpp"
 #include <iostream>
 #include <memory>
@@ -64,6 +65,12 @@ void printUsage(const char* program) {
 }
 
 int main(int argc, char* argv[]) {
+    // One-shot mode for the middle layer: no banner, no log file, exit code
+    // reports the outcome.
+    if (isSendVerificationMode(argc, argv)) {
+        return runSendVerification(argc, argv);
+    }
+
     printBanner();
     
     // Setup signal handlers

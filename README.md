@@ -83,6 +83,35 @@ Options:
   -o, --once              Process once and exit
 ```
 
+### Sending a verification code
+
+`--send-verification` sends one 6-digit code by SMTP and exits. The Velivolant
+middle layer runs it for email verification at sign-up.
+
+```bash
+export PENS_SMTP_SERVER=smtp.gmail.com     # default
+export PENS_SMTP_PORT=587                  # 587 = STARTTLS (default), 465 = implicit TLS
+export PENS_SMTP_USERNAME=you@gmail.com
+export PENS_SMTP_PASSWORD=your-app-password
+export PENS_SMTP_FROM=you@gmail.com        # optional, defaults to the username
+export PENS_VERIFICATION_CODE=482913
+./pens --send-verification --to new.user@example.com
+```
+
+Each setting can also be passed as a flag (`--smtp-server`, `--smtp-port`,
+`--smtp-username`, `--smtp-password`, `--from`, `--code`), but environment
+variables keep the password and code out of the process list. TLS is always
+used and the server certificate is verified against the system trust store
+(or the bundle in `SSL_CERT_FILE`).
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Sent |
+| 2 | Invalid input (missing credentials, bad address or code) |
+| 3 | Could not connect, TLS failed, or the server did not answer within 20 s |
+| 4 | Authentication failed |
+| 5 | The server refused the message |
+
 ## Email Provider Support
 
 PENS works with any IMAP-compatible email provider:
